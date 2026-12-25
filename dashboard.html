@@ -494,7 +494,7 @@
           </div>
           <div class="card kpi-card">
             <div class="kpi-label"><span>ربات‌ها (تتری / تومانی)</span><span id="portLiveCount" class="mono text-emerald">0 LIVE</span></div>
-            <div id="portBotCount" class="kpi-value mono">0</div>
+            <div id="portBotCount" class="kpi-value tabular">0</div>
             <div id="portOrdersSub" class="kpi-sub tabular">خرید باز: 0 · قفل فروش: 0</div>
           </div>
           <div class="card kpi-card">
@@ -524,7 +524,7 @@
         <div class="card">
           <div class="panel-head">
             <h2 class="panel-title">ربات‌های فعال و در حال اجرا</h2>
-            <span id="portRiskSummary" class="mono" style="font-size:12px;color:var(--text-secondary)"></span>
+            <span id="portRiskSummary" class="tabular" style="font-size:12px;color:var(--text-secondary)"></span>
           </div>
           <div class="panel-body">
             <div id="portfolioBotsGrid" class="bots-grid"></div>
@@ -1585,7 +1585,7 @@
       const allBots = d.bots || [];
       const uCnt = allBots.filter(b => b.quote_asset === 'USDT').length;
       const tCnt = allBots.filter(b => b.quote_asset === 'TMN').length;
-      document.getElementById('portBotCount').textContent = `${allBots.length} (${uCnt} تتری / ${tCnt} تومانی)`;
+      document.getElementById('portBotCount').innerHTML = `<bdi dir="ltr" class="mono">${allBots.length}</bdi> <span style="font-size:12px;font-weight:500;color:var(--text-secondary)">(${uCnt} تتری / ${tCnt} تومانی)</span>`;
       document.getElementById('portLiveCount').textContent = `${allBots.filter(b => b.mode === 'LIVE').length} LIVE`;
       document.getElementById('portOrdersSub').textContent =
         `خرید باز: ${allBots.reduce((a, b) => a + Number(b.latest?.active_buys || 0), 0)} · قفل فروش: ${allBots.reduce((a, b) => a + Number(b.latest?.locked_sells || 0), 0)}`;
@@ -1596,8 +1596,8 @@
       document.getElementById('portPnlTmn').innerHTML = `بازار تومانی: <bdi dir="ltr">${pnlT >= 0 ? '+' : ''}${fmtNum(pnlT, 0)} تومان</bdi>`;
 
       const pr = d.portfolio_risk || {};
-      document.getElementById('portRiskSummary').textContent =
-        `سقف سبد LIVE: USDT=${pr.max_total_usdt_budget || '∞'} | TMN=${pr.max_total_tmn_budget || '∞'} | تلگرام: ${pr.telegram_configured ? 'فعال' : 'خاموش'}`;
+      document.getElementById('portRiskSummary').innerHTML =
+        `سقف سبد LIVE: <bdi dir="ltr" class="mono">USDT=${pr.max_total_usdt_budget || '∞'}</bdi> · <bdi dir="ltr" class="mono">TMN=${pr.max_total_tmn_budget || '∞'}</bdi> · تلگرام: ${pr.telegram_configured ? 'فعال' : 'خاموش'}`;
 
       const shown = portMarketFilter === 'ALL' ? allBots : allBots.filter(b => b.quote_asset === portMarketFilter);
       const grid = document.getElementById('portfolioBotsGrid');
@@ -1731,12 +1731,12 @@
       const subCnt = Number(b.main_grid_size) / Number(b.subgrid_size);
       const capSub = Number(b.capital_per_main_grid) / subCnt;
       document.getElementById('configList').innerHTML = `
-        <div class="stat-row"><span>گرید اصلی / بودجه</span><strong class="mono"><bdi dir="ltr">${fmtMoney(b.main_grid_size, qa)} / ${fmtMoney(b.capital_per_main_grid, qa, qa === 'TMN' ? 0 : 2)}</bdi></strong></div>
-        <div class="stat-row"><span>زیرگرید / سهم پله / نوع</span><strong class="mono"><bdi dir="ltr">${fmtMoney(b.subgrid_size, qa)} / ${fmtMoney(capSub, qa, qa === 'TMN' ? 0 : 2)}</bdi> (${b.grid_type === 'GEOMETRIC' ? 'هندسی' : 'حسابی'})</strong></div>
-        <div class="stat-row"><span>هدف فروش / ارز سود</span><strong class="mono text-emerald">${b.sell_target_mode === 'STEPS' ? `${b.sell_target_steps} پله بالاتر` : `+${b.target_net_profit_pct}%`} · ${b.profit_asset_mode === 'BASE' ? ba : qa}</strong></div>
-        <div class="stat-row"><span>وزن خرید در کف / سود مرکب</span><strong class="mono"><bdi dir="ltr">+${b.order_weight_step || 0}%/step</bdi> · ${b.auto_compound ? 'مرکب فعال' : 'ثابت'}</strong></div>
-        <div class="stat-row"><span>فیلتر ریزش ۱h / سقف اسپرد</span><strong class="mono"><bdi dir="ltr">${Number(b.crash_guard_drop_pct) > 0 ? b.crash_guard_drop_pct + '%' : 'خاموش'} / ${b.max_spread_pct || '∞'}%</bdi></strong></div>
-        <div class="stat-row"><span>سقف سرمایه / کف–سقف قیمت</span><strong class="mono"><bdi dir="ltr">${b.max_bot_budget ? fmtMoney(b.max_bot_budget, qa, qa === 'TMN' ? 0 : 2) : '∞'} | ${b.min_price_floor ? fmtMoney(b.min_price_floor, qa) : '∞'}–${b.max_price_ceiling ? fmtMoney(b.max_price_ceiling, qa) : '∞'}</bdi></strong></div>
+        <div class="stat-row"><span>گرید اصلی / بودجه</span><strong><bdi dir="ltr" class="mono">${fmtMoney(b.main_grid_size, qa)} / ${fmtMoney(b.capital_per_main_grid, qa, qa === 'TMN' ? 0 : 2)}</bdi></strong></div>
+        <div class="stat-row"><span>زیرگرید / سهم پله / نوع</span><strong><bdi dir="ltr" class="mono">${fmtMoney(b.subgrid_size, qa)} / ${fmtMoney(capSub, qa, qa === 'TMN' ? 0 : 2)}</bdi> · ${b.grid_type === 'GEOMETRIC' ? 'هندسی' : 'حسابی'}</strong></div>
+        <div class="stat-row"><span>هدف فروش / ارز سود</span><strong class="text-emerald">${b.sell_target_mode === 'STEPS' ? `<bdi dir="ltr" class="mono">${b.sell_target_steps}</bdi> پله بالاتر` : `<bdi dir="ltr" class="mono">+${b.target_net_profit_pct}%</bdi>`} · <bdi dir="ltr" class="mono">${b.profit_asset_mode === 'BASE' ? ba : qa}</bdi></strong></div>
+        <div class="stat-row"><span>وزن خرید در کف / سود مرکب</span><strong><bdi dir="ltr" class="mono">+${b.order_weight_step || 0}%/step</bdi> · ${b.auto_compound ? 'مرکب فعال' : 'ثابت'}</strong></div>
+        <div class="stat-row"><span>فیلتر ریزش ۱ ساعته / سقف اسپرد</span><strong>${Number(b.crash_guard_drop_pct) > 0 ? `<bdi dir="ltr" class="mono">${b.crash_guard_drop_pct}%</bdi>` : 'خاموش'} · <bdi dir="ltr" class="mono">${b.max_spread_pct || '∞'}%</bdi></strong></div>
+        <div class="stat-row"><span>سقف سرمایه / کف–سقف قیمت</span><strong><bdi dir="ltr" class="mono">${b.max_bot_budget ? fmtMoney(b.max_bot_budget, qa, qa === 'TMN' ? 0 : 2) : '∞'}</bdi> · <bdi dir="ltr" class="mono">${b.min_price_floor ? fmtMoney(b.min_price_floor, qa) : '∞'}–${b.max_price_ceiling ? fmtMoney(b.max_price_ceiling, qa) : '∞'}</bdi></strong></div>
       `;
 
       const recent = (d.trades || []).slice(0, 6);
