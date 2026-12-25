@@ -1,0 +1,14 @@
+.env
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.lock
+*.log
+*.log.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backups/
+.DS_Store
+Thumbs.db
