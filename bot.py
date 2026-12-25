@@ -1,6 +1,6 @@
 import os
-import sys
 import re
+import math
 import time
 import json
 import sqlite3
@@ -43,7 +43,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=_handlers,
 )
-log = logging.getLogger("wallex-grid-v5")
+log = logging.getLogger("wallex-grid-v6")
 
 
 def D(value) -> Decimal:
@@ -61,13 +61,10 @@ def ceil_step(value: Decimal, step: Decimal) -> Decimal:
 
 
 def fmt_dec(value: Decimal, precision: int) -> str:
-    """Format Decimal cleanly without scientific notation and matching exchange precision."""
     if precision <= 0:
         return str(value.to_integral_value(rounding=ROUND_DOWN))
     q = Decimal(1).scaleb(-precision)
-    quantized = value.quantize(q, rounding=ROUND_DOWN)
-    s = format(quantized, "f")
-    return s
+    return format(value.quantize(q, rounding=ROUND_DOWN), "f")
 
 
 def now_iso() -> str:
@@ -88,7 +85,6 @@ LOCK_PATH = os.getenv("LOCK_PATH", "wallex_grid_v5.lock")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-# Curated 11 USDT pairs + 12 TMN pairs (USDTTMN + 11 TMN counterparts)
 CURATED_USDT_PAIRS = [
     "BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT", "DOGEUSDT",
     "TRXUSDT", "BNBUSDT", "XAUTUSDT", "PEPEUSDT", "ZECUSDT", "ARBUSDT",
@@ -100,7 +96,7 @@ CURATED_TMN_PAIRS = [
 
 
 # ---------------------------------------------------------------------------
-# Process Lock (cross-platform)
+# Single-Instance Process Lock
 # ---------------------------------------------------------------------------
 class ProcessLock:
     def __init__(self, path: str):
@@ -161,20 +157,25 @@ class ProcessLock:
                 pass
 
 
-def notify_telegram(text: str):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+# ---------------------------------------------------------------------------
+# Telegram Helper (Push + Optional Interactive Two-Way Commands)
+# ---------------------------------------------------------------------------
+def send_telegram(text: str, token: str = "", chat_id: str = ""):
+    tk = (token or TELEGRAM_BOT_TOKEN).strip()
+    cid = (chat_id or TELEGRAM_CHAT_ID).strip()
+    if not tk or not cid:
         return
     try:
-        data = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text}).encode("utf-8")
+        data = json.dumps({"chat_id": cid, "text": text}).encode("utf-8")
         req = urllib.request.Request(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            f"https://api.telegram.org/bot{tk}/sendMessage",
             data=data,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         urllib.request.urlopen(req, timeout=8).read()
     except Exception:
-        log.debug("Telegram notification failed", exc_info=True)
+        log.debug("Telegram send failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +204,7 @@ class WallexAPI:
             url += "?" + urllib.parse.urlencode(params)
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "WallexGridBot/5.0",
+            "User-Agent": "WallexGridBot/6.0",
         }
         if private:
             if not self.api_key:
@@ -226,8 +227,7 @@ class WallexAPI:
         return payload.get("result", payload)
 
     def all_markets(self) -> dict:
-        result = self.request("GET", "/v1/markets")
-        return result.get("symbols", {})
+        return self.request("GET", "/v1/markets").get("symbols", {})
 
     def order_book(self, symbol: str) -> dict:
         result = self.request("GET", "/v1/depth", params={"symbol": symbol})
@@ -257,10 +257,6 @@ class WallexAPI:
         }
 
     def balances(self) -> dict:
-        """
-        Wallex returns `value` = TOTAL (free + locked) and `locked` = locked in open orders.
-        Therefore available free balance = max(0, value - locked).
-        """
         res = self.request("GET", "/v1/account/balances", private=True)
         raw = res.get("balances", {})
         out = {}
@@ -284,7 +280,6 @@ class WallexAPI:
         return out
 
     def open_orders(self, symbol: str) -> dict:
-        """Fetch all open orders for a symbol across pages."""
         all_orders = {}
         page = 1
         while page <= 10:
@@ -294,11 +289,7 @@ class WallexAPI:
                 params={"symbol": symbol, "page": page, "per_page": 100},
                 private=True,
             )
-            orders = []
-            if isinstance(res, dict) and isinstance(res.get("orders"), list):
-                orders = res["orders"]
-            elif isinstance(res, list):
-                orders = res
+            orders = res.get("orders", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
             for o in orders:
                 cid = o.get("clientOrderId")
                 if cid:
@@ -336,7 +327,7 @@ class WallexAPI:
 
 
 # ---------------------------------------------------------------------------
-# Multi-Bot SQLite Store (WAL Mode)
+# Multi-Bot SQLite Store with Safe v5->v6 Schema Migration
 # ---------------------------------------------------------------------------
 class MultiStore:
     def __init__(self, db_path: str):
@@ -346,6 +337,7 @@ class MultiStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=30000")
         self._init_schema()
+        self._migrate_v6()
 
     def _init_schema(self):
         self.conn.executescript(
@@ -502,9 +494,51 @@ class MultiStore:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id TEXT,
+                action TEXT NOT NULL,
+                details TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
+
+    def _migrate_v6(self):
+        """Safely add Phase 2 & Phase 3 columns to existing bots table."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(bots)").fetchall()}
+        additions = {
+            "grid_type": "TEXT NOT NULL DEFAULT 'ARITHMETIC'",         # ARITHMETIC | GEOMETRIC
+            "geo_step_pct": "TEXT NOT NULL DEFAULT '0.5'",             # % step for GEOMETRIC mode
+            "sell_target_mode": "TEXT NOT NULL DEFAULT 'PCT'",         # PCT | STEPS
+            "sell_target_steps": "INTEGER NOT NULL DEFAULT 2",         # N steps above buy when STEPS
+            "order_weight_step": "TEXT NOT NULL DEFAULT '0'",          # +X% order size per deeper grid step (0 = flat)
+            "auto_compound": "INTEGER NOT NULL DEFAULT 0",             # 1 = reinvest realized PnL into budget
+            "profit_asset_mode": "TEXT NOT NULL DEFAULT 'QUOTE'",      # QUOTE (USDT/TMN) | BASE (accumulate coin)
+            "max_spread_pct": "TEXT NOT NULL DEFAULT '2.5'",           # Circuit breaker: pause buys if spread > X%
+            "crash_guard_drop_pct": "TEXT NOT NULL DEFAULT '0'",       # Circuit breaker: pause buys if 1h drop > X% (0=off)
+            "circuit_breaker_reason": "TEXT",                          # Active breaker reason if tripped
+        }
+        for col, ddl in additions.items():
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE bots ADD COLUMN {col} {ddl}")
+        self.conn.commit()
+
+        # Default portfolio-level risk config
+        if not self.get_meta("portfolio_risk"):
+            self.set_meta("portfolio_risk", json.dumps({
+                "max_total_usdt_budget": "",
+                "max_total_tmn_budget": "",
+                "max_base_exposure": {},
+                "telegram_token": TELEGRAM_BOT_TOKEN,
+                "telegram_chat_id": TELEGRAM_CHAT_ID,
+            }))
+
+    def get_meta(self, key: str):
+        row = self.conn.execute("SELECT value FROM engine_meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
 
     def set_meta(self, key: str, value: str):
         self.conn.execute(
@@ -514,10 +548,28 @@ class MultiStore:
         )
         self.conn.commit()
 
+    def get_portfolio_risk(self) -> dict:
+        raw = self.get_meta("portfolio_risk")
+        try:
+            return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
+    def add_audit(self, bot_id, action: str, details: str):
+        self.conn.execute(
+            "INSERT INTO audit_log (bot_id, action, details, created_at) VALUES (?,?,?,?)",
+            (bot_id, action, details[:400], now_iso()),
+        )
+        self.conn.execute(
+            "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 300)"
+        )
+        self.conn.commit()
+
     def save_live_balances(self, balances: dict):
         ts = now_iso()
+        keep = {"USDT", "TMN", "BTC", "ETH", "SOL", "XRP", "DOGE", "TRX", "BNB", "XAUT", "PEPE", "ZEC", "ARB"}
         for asset, b in balances.items():
-            if b["total"] > 0 or b["locked"] > 0 or asset in ("USDT", "TMN", "BTC", "ETH", "SOL", "XRP", "DOGE", "TRX", "BNB", "XAUT", "PEPE", "ZEC", "ARB"):
+            if b["total"] > 0 or b["locked"] > 0 or asset in keep:
                 self.conn.execute(
                     """INSERT INTO live_balances (asset, total, locked, free, updated_at) VALUES (?,?,?,?,?)
                        ON CONFLICT(asset) DO UPDATE SET
@@ -530,7 +582,6 @@ class MultiStore:
         row = self.conn.execute("SELECT free FROM live_balances WHERE asset=?", (asset.upper(),)).fetchone()
         return D(row["free"]) if row else D(0)
 
-    # --- Bots ---
     def all_bots(self) -> list:
         return [dict(r) for r in self.conn.execute("SELECT * FROM bots ORDER BY created_at ASC").fetchall()]
 
@@ -542,13 +593,19 @@ class MultiStore:
         self.conn.execute("UPDATE bots SET last_error=?, updated_at=? WHERE bot_id=?", (msg, now_iso(), bot_id))
         self.conn.commit()
 
+    def set_circuit_breaker(self, bot_id: str, reason):
+        self.conn.execute(
+            "UPDATE bots SET circuit_breaker_reason=?, updated_at=? WHERE bot_id=?",
+            (reason, now_iso(), bot_id),
+        )
+        self.conn.commit()
+
     def set_bot_status(self, bot_id: str, status: str):
         self.conn.execute("UPDATE bots SET status=?, updated_at=? WHERE bot_id=?", (status, now_iso(), bot_id))
         self.conn.commit()
 
     def seed_default_bot_if_empty(self):
-        cnt = self.conn.execute("SELECT COUNT(*) AS n FROM bots").fetchone()["n"]
-        if cnt > 0:
+        if self.conn.execute("SELECT COUNT(*) AS n FROM bots").fetchone()["n"] > 0:
             return
         ts = now_iso()
         self.conn.execute(
@@ -573,7 +630,7 @@ class MultiStore:
         )
         self.conn.commit()
 
-    # --- Subgrids ---
+    # --- Subgrids & Accounting ---
     def get_subgrid(self, bot_id: str, grid_id: str):
         r = self.conn.execute("SELECT * FROM subgrids WHERE bot_id=? AND grid_id=?", (bot_id, grid_id)).fetchone()
         return dict(r) if r else None
@@ -609,12 +666,41 @@ class MultiStore:
         ).fetchall()
         return sum((D(r["committed_quote"]) for r in rows), D(0))
 
+    def total_committed_by_quote_live(self, quote_asset: str) -> Decimal:
+        rows = self.conn.execute(
+            """SELECT s.committed_quote FROM subgrids s
+               JOIN bots b ON b.bot_id = s.bot_id
+               WHERE b.mode='LIVE' AND b.quote_asset=?
+                 AND s.state IN ('BUY_SUBMITTING','BUY_PENDING','SELL_PENDING','ERROR')""",
+            (quote_asset,),
+        ).fetchall()
+        return sum((D(r["committed_quote"]) for r in rows), D(0))
+
     def total_base_held_by_bot(self, bot_id: str) -> Decimal:
         rows = self.conn.execute(
             "SELECT sell_qty FROM subgrids WHERE bot_id=? AND state IN ('SELL_PENDING','ERROR')",
             (bot_id,),
         ).fetchall()
         return sum((D(r["sell_qty"]) for r in rows), D(0))
+
+    def total_base_held_across_live(self, base_asset: str) -> Decimal:
+        rows = self.conn.execute(
+            """SELECT s.sell_qty FROM subgrids s
+               JOIN bots b ON b.bot_id = s.bot_id
+               WHERE b.mode='LIVE' AND b.base_asset=? AND s.state IN ('SELL_PENDING','ERROR')""",
+            (base_asset,),
+        ).fetchall()
+        return sum((D(r["sell_qty"]) for r in rows), D(0))
+
+    def recent_high_bid(self, bot_id: str, lookback_seconds: int = 3600) -> Decimal:
+        cutoff = datetime.fromtimestamp(time.time() - lookback_seconds, tz=timezone.utc).isoformat()
+        rows = self.conn.execute(
+            "SELECT best_bid FROM bot_snapshots WHERE bot_id=? AND created_at>=?",
+            (bot_id, cutoff),
+        ).fetchall()
+        if not rows:
+            return D(0)
+        return max((D(r["best_bid"]) for r in rows), default=D(0))
 
     def save_subgrid(self, bot_id, grid_id, sub_index, main_index, limit_price, state, **kwargs):
         old = self.get_subgrid(bot_id, grid_id) or {}
@@ -720,7 +806,6 @@ class MultiStore:
                 now_iso(),
             ),
         )
-        # Keep only latest 260 live snapshots per bot for the real-time chart
         self.conn.execute(
             """DELETE FROM bot_snapshots
                WHERE bot_id=? AND id NOT IN (
@@ -730,13 +815,10 @@ class MultiStore:
         )
         self.conn.commit()
 
-    # --- Commands ---
     def pending_commands(self) -> list:
         return [
             dict(r)
-            for r in self.conn.execute(
-                "SELECT * FROM bot_commands WHERE status='PENDING' ORDER BY id ASC"
-            ).fetchall()
+            for r in self.conn.execute("SELECT * FROM bot_commands WHERE status='PENDING' ORDER BY id ASC").fetchall()
         ]
 
     def finish_command(self, cmd_id: int, status: str, result: str):
@@ -747,12 +829,8 @@ class MultiStore:
         self.conn.commit()
 
     def wipe_bot_runtime_data(self, bot_id: str):
-        self.conn.execute("DELETE FROM subgrids WHERE bot_id=?", (bot_id,))
-        self.conn.execute("DELETE FROM paper_orders WHERE bot_id=?", (bot_id,))
-        self.conn.execute("DELETE FROM paper_wallets WHERE bot_id=?", (bot_id,))
-        self.conn.execute("DELETE FROM trade_history WHERE bot_id=?", (bot_id,))
-        self.conn.execute("DELETE FROM bot_snapshots WHERE bot_id=?", (bot_id,))
-        self.conn.execute("DELETE FROM bot_orderbooks WHERE bot_id=?", (bot_id,))
+        for tbl in ("subgrids", "paper_orders", "paper_wallets", "trade_history", "bot_snapshots", "bot_orderbooks"):
+            self.conn.execute(f"DELETE FROM {tbl} WHERE bot_id=?", (bot_id,))
         self.conn.commit()
 
     def delete_bot_all(self, bot_id: str):
@@ -838,15 +916,11 @@ class BotPaperExchange:
             if self.fee_mode == "QUOTE":
                 needed *= (D(1) + self.buy_fee_rate)
             if w[self.quote_asset]["free"] < needed:
-                raise RuntimeError(
-                    f"Insufficient paper {self.quote_asset}: need {needed:.2f}, free {w[self.quote_asset]['free']:.2f}"
-                )
+                raise RuntimeError(f"Insufficient paper {self.quote_asset}")
             self._update_wallet(self.quote_asset, -needed, +needed)
         else:
             if w[self.base_asset]["free"] < quantity:
-                raise RuntimeError(
-                    f"Insufficient paper {self.base_asset}: need {quantity}, free {w[self.base_asset]['free']}"
-                )
+                raise RuntimeError(f"Insufficient paper {self.base_asset}")
             self._update_wallet(self.base_asset, -quantity, +quantity)
 
         ts = now_iso()
@@ -915,10 +989,7 @@ class BotPaperExchange:
                     ),
                 )
                 self.store.conn.commit()
-                log.info(
-                    "[%s][PAPER FILL] BUY %s qty=%s @ %s (ask=%s)",
-                    self.bot_id, r["client_order_id"], fill_qty, fill_price, best_ask,
-                )
+                log.info("[%s][PAPER FILL] BUY %s qty=%s @ %s", self.bot_id, r["client_order_id"], fill_qty, fill_price)
 
             elif side == "SELL" and best_bid >= limit_price:
                 avail = sum((lv["quantity"] for lv in book["bids"] if lv["price"] >= limit_price), D(0))
@@ -947,10 +1018,7 @@ class BotPaperExchange:
                     ),
                 )
                 self.store.conn.commit()
-                log.info(
-                    "[%s][PAPER FILL] SELL %s qty=%s @ %s (bid=%s)",
-                    self.bot_id, r["client_order_id"], fill_qty, fill_price, best_bid,
-                )
+                log.info("[%s][PAPER FILL] SELL %s qty=%s @ %s", self.bot_id, r["client_order_id"], fill_qty, fill_price)
 
     def open_orders(self) -> dict:
         rows = self.store.conn.execute(
@@ -991,7 +1059,7 @@ class BotPaperExchange:
 
 
 # ---------------------------------------------------------------------------
-# Multi-Grid Engine Orchestrator
+# Multi-Grid Engine v6 (Phase 1 + Phase 2 + Phase 3 Complete)
 # ---------------------------------------------------------------------------
 class MultiGridEngine:
     def __init__(self):
@@ -1001,18 +1069,81 @@ class MultiGridEngine:
         self.account_fees = {}
         self._last_markets_sync = 0.0
         self._last_balances_sync = 0.0
+        self._last_tg_poll = 0.0
+        self._tg_offset = 0
         self._reconciled_bots = set()
 
         self._sync_markets_and_fees(force=True)
         self.store.seed_default_bot_if_empty()
         self._sync_live_balances(force=True)
-
         log.info(
-            "Wallex Multi-Grid Engine v5 ready | api_key=%s | markets=%s | bots=%s",
+            "Wallex Multi-Grid Engine v6 ready | api_key=%s | markets=%s | bots=%s",
             "CONNECTED" if bool(API_KEY) else "NONE",
             len(self.markets),
             len(self.store.all_bots()),
         )
+
+    def _tg_creds(self):
+        pr = self.store.get_portfolio_risk()
+        tk = (pr.get("telegram_token") or TELEGRAM_BOT_TOKEN).strip()
+        cid = (pr.get("telegram_chat_id") or TELEGRAM_CHAT_ID).strip()
+        return tk, cid
+
+    def _notify(self, text: str):
+        tk, cid = self._tg_creds()
+        if tk and cid:
+            send_telegram(text, tk, cid)
+
+    def _poll_telegram_commands(self):
+        """Interactive two-way Telegram bot: /status, /balances, /pause <id>, /resume <id>, /stopall."""
+        tk, cid = self._tg_creds()
+        if not tk or not cid:
+            return
+        now = time.monotonic()
+        if (now - self._last_tg_poll) < 6:
+            return
+        self._last_tg_poll = now
+        try:
+            url = f"https://api.telegram.org/bot{tk}/getUpdates?timeout=0&offset={self._tg_offset}"
+            raw = urllib.request.urlopen(url, timeout=6).read().decode("utf-8")
+            updates = json.loads(raw).get("result", [])
+            for upd in updates:
+                self._tg_offset = max(self._tg_offset, int(upd["update_id"]) + 1)
+                msg = upd.get("message") or {}
+                if str((msg.get("chat") or {}).get("id", "")) != str(cid):
+                    continue
+                txt = str(msg.get("text") or "").strip()
+                if not txt.startswith("/"):
+                    continue
+                parts = txt.split()
+                cmd = parts[0].lower()
+                if cmd == "/status":
+                    lines = ["📊 وضعیت ربات‌های والکس گرید:"]
+                    for b in self.store.all_bots():
+                        ab, ls, er = self.store.counts_for_bot(b["bot_id"])
+                        _, pnl = self.store.realized_pnl_summary(b["bot_id"])
+                        lines.append(
+                            f"• {b['bot_id']} ({b['symbol']} | {b['mode']} | {b['status']}): "
+                            f"Buys={ab}, Sells={ls}, PnL={pnl:+.4f} {b['quote_asset']}"
+                        )
+                    self._notify("\n".join(lines))
+                elif cmd == "/balances":
+                    usdt = self.store.get_live_free("USDT")
+                    tmn = self.store.get_live_free("TMN")
+                    self._notify(f"💰 موجودی آزاد والکس:\nUSDT: {usdt:.2f}\nTMN: {tmn:,.0f}")
+                elif cmd == "/pause" and len(parts) > 1:
+                    self.store.set_bot_status(parts[1], "PAUSED")
+                    self.store.add_audit(parts[1], "TELEGRAM_PAUSE", "Paused via Telegram")
+                    self._notify(f"⏸ ربات {parts[1]} متوقف موقت شد.")
+                elif cmd == "/resume" and len(parts) > 1:
+                    self.store.set_bot_status(parts[1], "RUNNING")
+                    self.store.add_audit(parts[1], "TELEGRAM_RESUME", "Resumed via Telegram")
+                    self._notify(f"▶️ ربات {parts[1]} دوباره فعال شد.")
+                elif cmd == "/stopall":
+                    self._global_emergency_stop("Telegram /stopall")
+                    self._notify("🛑 توقف اضطراری کل سبد اجرا شد.")
+        except Exception:
+            log.debug("Telegram poll skipped", exc_info=True)
 
     def _sync_markets_and_fees(self, force: bool = False):
         now = time.monotonic()
@@ -1021,7 +1152,6 @@ class MultiGridEngine:
         try:
             self.markets = self.api.all_markets()
             self._last_markets_sync = now
-            # Persist compact markets catalog for dashboard dropdown & live calculator
             catalog = {}
             for sym, info in self.markets.items():
                 qa = info.get("quoteAsset", "")
@@ -1048,11 +1178,10 @@ class MultiGridEngine:
         if API_KEY:
             try:
                 self.account_fees = self.api.fees()
-                fee_export = {
+                self.store.set_meta("account_fees", json.dumps({
                     s: {"maker": str(v["maker"]), "taker": str(v["taker"])}
                     for s, v in self.account_fees.items()
-                }
-                self.store.set_meta("account_fees", json.dumps(fee_export))
+                }))
             except Exception:
                 log.exception("Failed syncing Wallex /v1/account/fee")
 
@@ -1069,10 +1198,8 @@ class MultiGridEngine:
         except Exception:
             log.exception("Failed syncing Wallex /v1/account/balances")
 
-    # --- Bot helper math ---
     def _bot_tag(self, bot_id: str) -> str:
-        cleaned = re.sub(r"[^A-Za-z0-9]", "", bot_id).upper()
-        return cleaned[:8] or "BOT"
+        return (re.sub(r"[^A-Za-z0-9]", "", bot_id).upper()[:8]) or "BOT"
 
     def _market_spec(self, symbol: str):
         m = self.markets.get(symbol)
@@ -1095,48 +1222,57 @@ class MultiGridEngine:
             "FILLED", "CANCELED", "REJECTED", "EXPIRED"
         )
 
-    # --- Command processor (Emergency Stop, Cancel Buys, Reconcile, Reset, Delete) ---
+    def _global_emergency_stop(self, source: str):
+        total_canceled = 0
+        for b in self.store.all_bots():
+            self.store.set_bot_status(b["bot_id"], "PAUSED")
+            total_canceled += self._cancel_all_open_buys(b)
+        self.store.add_audit(None, "GLOBAL_EMERGENCY_STOP", f"{source}: paused all bots, canceled {total_canceled} buys")
+        log.warning("GLOBAL EMERGENCY STOP (%s): canceled %s buys", source, total_canceled)
+        return total_canceled
+
     def _process_commands(self):
-        cmds = self.store.pending_commands()
-        for cmd in cmds:
-            cid = cmd["id"]
-            bot_id = cmd["bot_id"]
-            action = cmd["action"]
-            bot = self.store.get_bot(bot_id)
-            if not bot:
-                self.store.finish_command(cid, "DONE", "Bot not found")
-                continue
+        for cmd in self.store.pending_commands():
+            cid, bot_id, action = cmd["id"], cmd["bot_id"], cmd["action"]
             try:
+                if action == "GLOBAL_EMERGENCY_STOP":
+                    n = self._global_emergency_stop("Dashboard Kill Switch")
+                    self._notify(f"🛑 توقف اضطراری کل سبد: {n} سفارش خرید باز لغو شد.")
+                    self.store.finish_command(cid, "DONE", f"Paused all bots; canceled {n} buys")
+                    continue
+
+                bot = self.store.get_bot(bot_id)
+                if not bot:
+                    self.store.finish_command(cid, "DONE", "Bot not found")
+                    continue
+
                 if action in ("EMERGENCY_STOP", "CANCEL_ALL_BUYS"):
                     if action == "EMERGENCY_STOP":
                         self.store.set_bot_status(bot_id, "PAUSED")
                     canceled = self._cancel_all_open_buys(bot)
-                    msg = f"{action}: canceled {canceled} open buy orders"
-                    log.warning("[%s] %s", bot_id, msg)
+                    msg = f"{action}: canceled {canceled} open buys"
+                    self.store.add_audit(bot_id, action, msg)
                     if bot["telegram_alerts"]:
-                        notify_telegram(f"🛑 [{bot_id}] {msg}")
+                        self._notify(f"🛑 [{bot_id}] {msg}")
                     self.store.finish_command(cid, "DONE", msg)
-
                 elif action == "RECONCILE":
                     self._reconciled_bots.discard(bot_id)
                     self._reconcile_live_bot(bot)
-                    self.store.finish_command(cid, "DONE", "Reconciled with Wallex")
-
+                    self.store.add_audit(bot_id, "RECONCILE", "Reconciled with Wallex exchange")
+                    self.store.finish_command(cid, "DONE", "Reconciled")
                 elif action == "RESET_PAPER":
                     if bot["mode"] != "PAPER":
-                        self.store.finish_command(cid, "ERROR", "Reset only allowed in PAPER mode")
+                        self.store.finish_command(cid, "ERROR", "Only allowed in PAPER mode")
                     else:
                         self.store.wipe_bot_runtime_data(bot_id)
                         self.store.set_bot_error(bot_id, None)
-                        log.info("[%s] Paper bot reset cleanly", bot_id)
-                        self.store.finish_command(cid, "DONE", "Paper bot reset")
-
+                        self.store.add_audit(bot_id, "RESET_PAPER", "Paper bot reset to initial balance")
+                        self.store.finish_command(cid, "DONE", "Paper reset")
                 elif action == "DELETE_BOT":
                     self._cancel_all_open_buys(bot)
                     self.store.delete_bot_all(bot_id)
-                    log.info("[%s] Bot deleted", bot_id)
-                    self.store.finish_command(cid, "DONE", "Bot deleted")
-
+                    self.store.add_audit(bot_id, "DELETE_BOT", f"Deleted bot {bot['symbol']}")
+                    self.store.finish_command(cid, "DONE", "Deleted")
                 else:
                     self.store.finish_command(cid, "ERROR", f"Unknown action: {action}")
             except Exception as exc:
@@ -1150,11 +1286,10 @@ class MultiGridEngine:
         for g in self.store.bot_subgrids(bot["bot_id"]):
             if g["state"] in ("BUY_PENDING", "BUY_SUBMITTING") and g.get("buy_id"):
                 try:
-                    if bot["mode"] == "PAPER":
+                    if paper:
                         paper.cancel_order(g["buy_id"])
                     else:
                         self.api.cancel_order(g["buy_id"])
-                    # Re-check order for race fill before unlocking
                     order = paper.get_order(g["buy_id"]) if paper else self.api.get_order(g["buy_id"])
                     if D(order.get("executedQty", "0")) > 0:
                         self._create_sell_for_fills(bot, spec, paper, g, order)
@@ -1162,11 +1297,11 @@ class MultiGridEngine:
                         self.store.save_subgrid(
                             bot["bot_id"], g["grid_id"], g["subgrid_index"], g["main_grid_index"],
                             g["limit_price"], "READY", buy_id=None, buy_created_at=None,
-                            committed_quote="0", note="Canceled by user command",
+                            committed_quote="0", note="Canceled by command",
                         )
                     canceled += 1
                 except Exception:
-                    log.exception("[%s] Failed canceling buy %s", bot["bot_id"], g["buy_id"])
+                    log.exception("[%s] Cancel buy failed: %s", bot["bot_id"], g["buy_id"])
         return canceled
 
     def _reconcile_live_bot(self, bot: dict):
@@ -1176,12 +1311,11 @@ class MultiGridEngine:
         spec = self._market_spec(bot["symbol"])
         open_map = self.api.open_orders(bot["symbol"])
         for g in self.store.bot_subgrids(bot_id):
-            st = g["state"]
-            if st == "BUY_SUBMITTING" and g.get("buy_id"):
+            if g["state"] == "BUY_SUBMITTING" and g.get("buy_id"):
                 if g["buy_id"] in open_map:
                     self.store.save_subgrid(
                         bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
-                        g["limit_price"], "BUY_PENDING", note="Reconciled open buy on startup",
+                        g["limit_price"], "BUY_PENDING", note="Reconciled open buy",
                     )
                 else:
                     try:
@@ -1192,17 +1326,15 @@ class MultiGridEngine:
                             self.store.save_subgrid(
                                 bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
                                 g["limit_price"], "READY", buy_id=None, committed_quote="0",
-                                note="Order not found on exchange; unlocked",
+                                note="Not found on exchange; unlocked",
                             )
                     except Exception:
-                        log.warning("[%s] Could not reconcile BUY_SUBMITTING %s", bot_id, g["buy_id"])
+                        log.warning("[%s] Reconcile skipped for %s", bot_id, g["buy_id"])
         self._reconciled_bots.add(bot_id)
 
-    # --- Per-Bot Cycle Execution ---
     def _compute_net_bought(self, bot: dict, order: dict, executed_qty: Decimal, executed_sum: Decimal):
         fills = order.get("fills") or []
-        base_fee = D(0)
-        quote_fee = D(0)
+        base_fee, quote_fee = D(0), D(0)
         if fills:
             for f in fills:
                 fv = D(f.get("fee", "0"))
@@ -1219,12 +1351,11 @@ class MultiGridEngine:
         return max(D(0), executed_qty - base_fee), base_fee, quote_fee
 
     def _handle_closed_buy(self, bot: dict, spec: dict, paper, g: dict, order: dict):
-        executed_qty = D(order.get("executedQty", "0"))
-        if executed_qty <= 0:
+        if D(order.get("executedQty", "0")) <= 0:
             self.store.save_subgrid(
                 bot["bot_id"], g["grid_id"], g["subgrid_index"], g["main_grid_index"],
                 g["limit_price"], "READY", buy_id=None, buy_created_at=None,
-                committed_quote="0", note="Buy closed with zero fill; unlocked",
+                committed_quote="0", note="Buy canceled with zero fill",
             )
             return
         self._create_sell_for_fills(bot, spec, paper, g, order)
@@ -1242,30 +1373,39 @@ class MultiGridEngine:
             return
 
         net_base, base_fee, quote_fee = self._compute_net_bought(bot, order, executed_qty, executed_sum)
-        sell_qty = floor_step(net_base, spec["step"])
         total_cost = executed_sum + quote_fee
-        profit_pct = D(bot["target_net_profit_pct"])
         sell_fee_rate = D(bot["sell_fee_rate"])
-        desired_net = total_cost * (D(1) + profit_pct / D(100))
+        sell_mode = bot.get("sell_target_mode") or "PCT"
 
-        if sell_qty < spec["min_qty"]:
+        if sell_mode == "STEPS":
+            n_steps = max(1, int(bot.get("sell_target_steps") or 2))
+            if (bot.get("grid_type") or "ARITHMETIC") == "GEOMETRIC":
+                step_ratio = D(1) + D(bot.get("geo_step_pct") or "0.5") / D(100)
+                target_sell = ceil_step(avg_buy * (step_ratio ** n_steps), spec["tick"])
+            else:
+                target_sell = ceil_step(avg_buy + D(bot["subgrid_size"]) * D(n_steps), spec["tick"])
+            sell_qty = floor_step(net_base, spec["step"])
+        else:
+            profit_pct = D(bot["target_net_profit_pct"])
+            desired_net = total_cost * (D(1) + profit_pct / D(100))
+            if (bot.get("profit_asset_mode") or "QUOTE") == "BASE":
+                # Keep profit in base coin: sell only enough base to recover original cost + sell fee
+                target_sell = ceil_step(desired_net / (net_base * (D(1) - sell_fee_rate)), spec["tick"])
+                recover_qty = total_cost / (target_sell * (D(1) - sell_fee_rate))
+                sell_qty = floor_step(min(net_base, recover_qty), spec["step"])
+            else:
+                sell_qty = floor_step(net_base, spec["step"])
+                if sell_qty <= 0:
+                    sell_qty = D(0)
+                target_sell = ceil_step(desired_net / (sell_qty * (D(1) - sell_fee_rate)), spec["tick"]) if sell_qty > 0 else D(0)
+
+        if sell_qty < spec["min_qty"] or sell_qty * target_sell < spec["min_notional"]:
             self.store.save_subgrid(
                 bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
                 g["limit_price"], "ERROR", buy_avg_price=str(avg_buy),
                 bought_qty=str(executed_qty), net_bought_qty=str(net_base),
                 buy_quote_spent=str(total_cost), committed_quote=str(total_cost),
-                note="Net bought qty below minQty; locked",
-            )
-            return
-
-        target_sell = ceil_step(desired_net / (sell_qty * (D(1) - sell_fee_rate)), spec["tick"])
-        if sell_qty * target_sell < spec["min_notional"]:
-            self.store.save_subgrid(
-                bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
-                g["limit_price"], "ERROR", buy_avg_price=str(avg_buy),
-                bought_qty=str(executed_qty), net_bought_qty=str(net_base),
-                buy_quote_spent=str(total_cost), committed_quote=str(total_cost),
-                note="Sell notional below minNotional; locked",
+                note="Sell qty/notional below Wallex minimum; locked",
             )
             return
 
@@ -1283,10 +1423,9 @@ class MultiGridEngine:
         qty_str = fmt_dec(sell_qty, spec["step_prec"])
 
         try:
-            if bot["mode"] == "PAPER":
-                so = paper.create_limit("SELL", target_sell, sell_qty, sell_cid)
-            else:
-                so = self.api.create_limit(bot["symbol"], "SELL", price_str, qty_str, sell_cid)
+            so = paper.create_limit("SELL", target_sell, sell_qty, sell_cid) if paper else self.api.create_limit(
+                bot["symbol"], "SELL", price_str, qty_str, sell_cid
+            )
             ret_sid = so.get("clientOrderId", sell_cid)
             self.store.save_subgrid(
                 bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
@@ -1296,15 +1435,9 @@ class MultiGridEngine:
                 sell_qty=str(sell_qty), sell_price=str(target_sell),
                 committed_quote=str(total_cost), note="Locked until sell fills",
             )
-            log.info(
-                "[%s][%s] LOCKED %s -> SELL @ %s qty=%s (bought @ %s)",
-                bot_id, bot["mode"], g["grid_id"], price_str, qty_str, f"{avg_buy:.4f}",
-            )
+            log.info("[%s][%s] LOCKED %s -> SELL @ %s qty=%s", bot_id, bot["mode"], g["grid_id"], price_str, qty_str)
             if bot["telegram_alerts"]:
-                notify_telegram(
-                    f"🟢 [{bot['mode']}] {bot['symbol']} BUY filled @ {avg_buy:.2f}\n"
-                    f"🔒 SELL placed @ {price_str} (qty {qty_str})"
-                )
+                self._notify(f"🟢 [{bot['mode']}] {bot['symbol']} خرید @ {avg_buy:.2f}\n🔒 فروش ثبت شد @ {price_str}")
         except Exception as exc:
             self.store.save_subgrid(
                 bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
@@ -1315,7 +1448,58 @@ class MultiGridEngine:
             )
             log.exception("[%s] Failed placing SELL for %s", bot_id, g["grid_id"])
             if bot["telegram_alerts"]:
-                notify_telegram(f"🚨 [{bot['mode']}] {bot['symbol']} SELL failed: {exc}")
+                self._notify(f"🚨 [{bot['mode']}] خطای ثبت فروش {bot['symbol']}: {exc}")
+
+    def _candidate_levels(self, bot: dict, lower: Decimal, upper: Decimal, spec: dict) -> list:
+        """
+        Return list of (subgrid_index, level_price, depth_step) ordered from closest to current price downward.
+        Supports both ARITHMETIC (fixed quote step) and GEOMETRIC (percentage step).
+        """
+        gtype = (bot.get("grid_type") or "ARITHMETIC").upper()
+        anchor = D(bot["grid_anchor"])
+        if gtype == "GEOMETRIC":
+            pct = float(D(bot.get("geo_step_pct") or "0.5")) / 100.0
+            ratio = 1.0 + max(0.0005, pct)
+            base_ref = float(anchor) if anchor > 0 else 1.0
+            lo_f = max(float(spec["tick"]), float(lower))
+            up_f = max(lo_f, float(upper))
+            first_idx = math.ceil(math.log(lo_f / base_ref) / math.log(ratio))
+            last_idx = math.floor(math.log(up_f / base_ref) / math.log(ratio))
+            out = []
+            for depth, idx in enumerate(range(last_idx, first_idx - 1, -1)):
+                lvl = floor_step(D(base_ref * (ratio ** idx)), spec["tick"])
+                if lower <= lvl <= upper and lvl > 0:
+                    out.append((idx, lvl, depth))
+            return out
+        else:
+            sub_size = D(bot["subgrid_size"])
+            first_idx = int(((lower - anchor) / sub_size).to_integral_value(rounding=ROUND_UP))
+            last_idx = int(((upper - anchor) / sub_size).to_integral_value(rounding=ROUND_DOWN))
+            out = []
+            for depth, idx in enumerate(range(last_idx, first_idx - 1, -1)):
+                lvl = floor_step(anchor + D(idx) * sub_size, spec["tick"])
+                if lower <= lvl <= upper and lvl > 0:
+                    out.append((idx, lvl, depth))
+            return out
+
+    def _check_circuit_breakers(self, bot: dict, book: dict) -> str:
+        """Return reason string if a safety circuit breaker trips, else None."""
+        bid = book["best_bid"]
+        spread = book["spread"]
+        max_sp_pct = D(bot.get("max_spread_pct") or "0")
+        if max_sp_pct > 0 and bid > 0:
+            sp_pct = (spread / bid) * D(100)
+            if sp_pct > max_sp_pct:
+                return f"اسپرد غیرعادی ({sp_pct:.2f}% > {max_sp_pct}%)"
+
+        crash_pct = D(bot.get("crash_guard_drop_pct") or "0")
+        if crash_pct > 0 and bid > 0:
+            hi_1h = self.store.recent_high_bid(bot["bot_id"], 3600)
+            if hi_1h > 0:
+                drop = ((hi_1h - bid) / hi_1h) * D(100)
+                if drop >= crash_pct:
+                    return f"فیلتر ریزش تند ({drop:.2f}% افت در ۱ ساعت ≥ {crash_pct}%)"
+        return None
 
     def _run_bot_once(self, bot: dict):
         bot_id = bot["bot_id"]
@@ -1323,7 +1507,6 @@ class MultiGridEngine:
         mode = bot["mode"]
         spec = self._market_spec(symbol)
 
-        # 1. Read LIVE Order Book (never lastPrice!)
         book = self.api.order_book(symbol)
         ps = bot["price_source"]
         cur_price = book["best_bid"] if ps == "BID" else (book["best_ask"] if ps == "ASK" else book["mid_price"])
@@ -1333,43 +1516,40 @@ class MultiGridEngine:
         sub_size = D(bot["subgrid_size"])
         anchor = D(bot["grid_anchor"])
         win_ratio = D(bot["window_ratio"])
-        sub_count = main_size / sub_size
-        cap_sub = cap_main / sub_count
+        sub_count = max(D(1), main_size / sub_size)
+        base_cap_sub = cap_main / sub_count
+
+        # Auto-compound: scale per-subgrid capital proportionally to realized profit
+        n_sells, total_pnl = self.store.realized_pnl_summary(bot_id)
+        if bot.get("auto_compound") and total_pnl > 0 and cap_main > 0:
+            compound_mult = D(1) + (total_pnl / cap_main)
+            cap_main_eff = cap_main * compound_mult
+            base_cap_sub = base_cap_sub * compound_mult
+        else:
+            cap_main_eff = cap_main
 
         lower = cur_price - (main_size * win_ratio)
         upper = cur_price
 
-        # Save live top-8 orderbook ladder for dashboard
         self.store.save_orderbook(bot_id, {
             "best_bid": str(book["best_bid"]),
             "best_ask": str(book["best_ask"]),
             "mid_price": str(book["mid_price"]),
             "spread": str(book["spread"]),
-            "asks": [
-                {"price": str(a["price"]), "quantity": str(a["quantity"]), "total": str(a["price"] * a["quantity"])}
-                for a in book["asks"][:8]
-            ],
-            "bids": [
-                {"price": str(b["price"]), "quantity": str(b["quantity"]), "total": str(b["price"] * b["quantity"])}
-                for b in book["bids"][:8]
-            ],
+            "asks": [{"price": str(a["price"]), "quantity": str(a["quantity"]), "total": str(a["price"] * a["quantity"])} for a in book["asks"][:8]],
+            "bids": [{"price": str(b["price"]), "quantity": str(b["quantity"]), "total": str(b["price"] * b["quantity"])} for b in book["bids"][:8]],
             "updated_at": now_iso(),
         })
 
         paper = BotPaperExchange(self.store, bot, spec["step"]) if mode == "PAPER" else None
-
-        # Startup live reconciliation
         if mode == "LIVE" and bot_id not in self._reconciled_bots:
             self._reconcile_live_bot(bot)
-
-        # 2. Match paper orders against live Order Book
         if mode == "PAPER":
             paper.match_against_order_book(book)
 
-        # 3. Bulk open orders fetch
         open_map = paper.open_orders() if mode == "PAPER" else self.api.open_orders(symbol)
 
-        # 4. Manage existing active/locked subgrids (ALWAYS runs even if PAUSED so sells complete!)
+        # Manage existing active/locked orders (runs even if PAUSED or breaker tripped!)
         for g in self.store.bot_subgrids(bot_id):
             st = g["state"]
             if st == "BUY_PENDING" and g.get("buy_id"):
@@ -1379,19 +1559,17 @@ class MultiGridEngine:
                 if buy_id in open_map and not outside:
                     continue
                 if buy_id in open_map and outside:
-                    log.info("[%s][%s] Cancel BUY %s (outside range)", bot_id, mode, g["grid_id"])
                     try:
                         if paper:
                             paper.cancel_order(buy_id)
                         else:
                             self.api.cancel_order(buy_id)
                     except Exception:
-                        log.exception("[%s] Cancel failed for %s", bot_id, buy_id)
+                        log.exception("[%s] Cancel failed: %s", bot_id, buy_id)
                         continue
                 try:
                     order = paper.get_order(buy_id) if paper else self.api.get_order(buy_id)
                 except Exception:
-                    log.exception("[%s] get_order failed for %s", bot_id, buy_id)
                     continue
                 if not self.order_is_active(order):
                     self._handle_closed_buy(bot, spec, paper, g, order)
@@ -1403,7 +1581,6 @@ class MultiGridEngine:
                 try:
                     order = paper.get_order(sell_id) if paper else self.api.get_order(sell_id)
                 except Exception:
-                    log.exception("[%s] get_order failed for sell %s", bot_id, sell_id)
                     continue
                 executed = D(order.get("executedQty", "0"))
                 exec_sum = D(order.get("executedSum", "0"))
@@ -1412,8 +1589,7 @@ class MultiGridEngine:
                 if ostatus == "FILLED" or (not order.get("active") and expected > 0 and executed >= expected - spec["step"]):
                     fills = order.get("fills") or []
                     sell_fee = sum((D(f.get("fee", "0")) for f in fills), D(0)) if fills else exec_sum * D(bot["sell_fee_rate"])
-                    net_proc = exec_sum - sell_fee
-                    pnl = net_proc - D(g["buy_quote_spent"] or "0")
+                    pnl = (exec_sum - sell_fee) - D(g["buy_quote_spent"] or "0")
                     avg_sell = exec_sum / executed if executed > 0 else D(g["sell_price"] or "0")
                     self.store.record_trade(
                         bot_id, mode, symbol, g["grid_id"], g["cycle_no"], "SELL",
@@ -1423,48 +1599,55 @@ class MultiGridEngine:
                     self.store.save_subgrid(
                         bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
                         g["limit_price"], "COMPLETED", buy_id=None, sell_id=None,
-                        committed_quote="0", note=f"Sell filled; PnL={pnl:+.4f} {bot['quote_asset']}",
+                        committed_quote="0", note=f"Sell filled; PnL={pnl:+.4f}",
                     )
-                    log.info(
-                        "[%s][%s] UNLOCKED %s | SELL @ %s | Net PnL: %+.4f %s",
-                        bot_id, mode, g["grid_id"], f"{avg_sell:.2f}", pnl, bot["quote_asset"],
-                    )
+                    log.info("[%s][%s] UNLOCKED %s | PnL %+.4f %s", bot_id, mode, g["grid_id"], pnl, bot["quote_asset"])
                     if bot["telegram_alerts"]:
-                        notify_telegram(
-                            f"💰 [{mode}] {symbol} SELL filled @ {avg_sell:.2f}\n"
-                            f"Net PnL: {pnl:+.4f} {bot['quote_asset']}"
-                        )
+                        self._notify(f"💰 [{mode}] {symbol} فروش @ {avg_sell:.2f}\nسود خالص: {pnl:+.4f} {bot['quote_asset']}")
                 elif not self.order_is_active(order):
                     self.store.save_subgrid(
                         bot_id, g["grid_id"], g["subgrid_index"], g["main_grid_index"],
-                        g["limit_price"], "ERROR",
-                        note=f"Sell incomplete (status={ostatus}, {executed}/{expected})",
+                        g["limit_price"], "ERROR", note=f"Sell incomplete ({ostatus})",
                     )
 
-        # 5. Stage new LIMIT BUYs only if RUNNING
+        # Circuit breakers check before staging new buys
+        breaker = self._check_circuit_breakers(bot, book)
+        if breaker != bot.get("circuit_breaker_reason"):
+            self.store.set_circuit_breaker(bot_id, breaker)
+            if breaker:
+                self.store.add_audit(bot_id, "CIRCUIT_BREAKER", breaker)
+                if bot["telegram_alerts"]:
+                    self._notify(f"⚠️ [{bot_id}] خرید جدید موقتاً متوقف شد: {breaker}")
+
+        # Stage new LIMIT BUYs
         active_buys, locked_sells, err_cnt = self.store.counts_for_bot(bot_id)
-        if bot["status"] == "RUNNING":
+        if bot["status"] == "RUNNING" and not breaker:
+            prisk = self.store.get_portfolio_risk()
             max_locked = bot.get("max_locked_sells")
             floor_p = D(bot["min_price_floor"]) if bot.get("min_price_floor") else None
             ceil_p = D(bot["max_price_ceiling"]) if bot.get("max_price_ceiling") else None
             max_budget = D(bot["max_bot_budget"]) if bot.get("max_bot_budget") else None
+            weight_step = D(bot.get("order_weight_step") or "0") / D(100)
+
+            # Portfolio-level caps for LIVE bots
+            port_cap_key = "max_total_usdt_budget" if bot["quote_asset"] == "USDT" else "max_total_tmn_budget"
+            port_cap = D(prisk.get(port_cap_key)) if prisk.get(port_cap_key) else None
+            port_committed = self.store.total_committed_by_quote_live(bot["quote_asset"]) if mode == "LIVE" else D(0)
+
+            base_exp_map = prisk.get("max_base_exposure") or {}
+            max_base_cap = D(base_exp_map.get(bot["base_asset"])) if base_exp_map.get(bot["base_asset"]) else None
+            cur_base_exp = self.store.total_base_held_across_live(bot["base_asset"]) if (mode == "LIVE" and max_base_cap) else D(0)
 
             if max_locked is None or locked_sells < int(max_locked):
-                first_idx = int(((lower - anchor) / sub_size).to_integral_value(rounding=ROUND_UP))
-                last_idx = int(((upper - anchor) / sub_size).to_integral_value(rounding=ROUND_DOWN))
                 created = 0
                 max_active = int(bot["max_active_buys"])
                 max_new = int(bot["max_new_per_cycle"])
-
-                live_free_quote = self.store.get_live_free(bot["quote_asset"]) if mode == "LIVE" else None
+                live_free_q = self.store.get_live_free(bot["quote_asset"]) if mode == "LIVE" else None
                 bot_committed = self.store.total_committed_for_bot(bot_id)
 
-                for idx in range(last_idx, first_idx - 1, -1):
+                for idx, level, depth in self._candidate_levels(bot, lower, upper, spec):
                     if created >= max_new or active_buys >= max_active:
                         break
-                    level = floor_step(anchor + D(idx) * sub_size, spec["tick"])
-                    if level < lower or level > upper or level <= 0:
-                        continue
                     if floor_p is not None and level < floor_p:
                         continue
                     if ceil_p is not None and level > ceil_p:
@@ -1475,75 +1658,79 @@ class MultiGridEngine:
                     if existing and existing["state"] in ("BUY_SUBMITTING", "BUY_PENDING", "SELL_PENDING", "ERROR"):
                         continue
 
+                    # Optional weighted sizing: deeper subgrids scale up gently
+                    weight_mult = min(D("3.0"), D(1) + weight_step * D(min(depth, 50)))
+                    cap_this = base_cap_sub * weight_mult
+
                     main_idx = int(((level - anchor) / main_size).to_integral_value(rounding=ROUND_DOWN))
-                    committed_main = self.store.committed_for_main_grid(bot_id, main_idx)
-                    if committed_main + cap_sub > cap_main:
+                    if self.store.committed_for_main_grid(bot_id, main_idx) + cap_this > cap_main_eff:
                         continue
 
-                    qty = floor_step(cap_sub / level, spec["step"])
-                    if qty * level < spec["min_notional"] and cap_sub >= spec["min_notional"]:
+                    qty = floor_step(cap_this / level, spec["step"])
+                    if qty * level < spec["min_notional"] and cap_this >= spec["min_notional"]:
                         qty = ceil_step(spec["min_notional"] / level, spec["step"])
-                    order_notional = qty * level
-                    if qty < spec["min_qty"] or order_notional < spec["min_notional"]:
+                    notional = qty * level
+                    if qty < spec["min_qty"] or notional < spec["min_notional"]:
                         continue
 
-                    if max_budget is not None and bot_committed + order_notional > max_budget:
+                    if max_budget is not None and bot_committed + notional > max_budget:
                         break
-                    if mode == "LIVE" and live_free_quote is not None and live_free_quote < order_notional:
-                        break
+                    if mode == "LIVE":
+                        if port_cap is not None and port_committed + notional > port_cap:
+                            break
+                        if max_base_cap is not None and cur_base_exp + qty > max_base_cap:
+                            break
+                        if live_free_q is not None and live_free_q < notional:
+                            break
 
                     next_cycle = (int(existing["cycle_no"]) + 1) if existing else 1
-                    tag = self._bot_tag(bot_id)
-                    buy_cid = f"G{tag}-B-{idx}-{next_cycle}"
+                    buy_cid = f"G{self._bot_tag(bot_id)}-B-{idx}-{next_cycle}"
                     price_str = fmt_dec(level, spec["tick_prec"])
                     qty_str = fmt_dec(qty, spec["step_prec"])
 
                     self.store.save_subgrid(
                         bot_id, grid_id, idx, main_idx, price_str, "BUY_SUBMITTING",
                         cycle_no=next_cycle, buy_id=buy_cid, sell_id=None,
-                        buy_created_at=now_iso(), committed_quote=str(order_notional),
+                        buy_created_at=now_iso(), committed_quote=str(notional),
                         note="Submitting buy",
                     )
                     try:
-                        if mode == "PAPER":
+                        if paper:
                             o = paper.create_limit("BUY", level, qty, buy_cid)
                         else:
                             o = self.api.create_limit(symbol, "BUY", price_str, qty_str, buy_cid)
-                            if live_free_quote is not None:
-                                live_free_quote -= order_notional
-                        ret_id = o.get("clientOrderId", buy_cid)
+                            if live_free_q is not None:
+                                live_free_q -= notional
+                            port_committed += notional
                         self.store.save_subgrid(
                             bot_id, grid_id, idx, main_idx, price_str, "BUY_PENDING",
-                            cycle_no=next_cycle, buy_id=ret_id, buy_created_at=now_iso(),
-                            committed_quote=str(order_notional), note="Limit buy active",
+                            cycle_no=next_cycle, buy_id=o.get("clientOrderId", buy_cid),
+                            buy_created_at=now_iso(), committed_quote=str(notional),
+                            note="Limit buy active",
                         )
                         created += 1
                         active_buys += 1
-                        bot_committed += order_notional
+                        bot_committed += notional
                     except Exception as exc:
-                        if mode == "PAPER":
+                        if paper:
                             self.store.save_subgrid(
                                 bot_id, grid_id, idx, main_idx, price_str, "READY",
                                 cycle_no=next_cycle, buy_id=None, committed_quote="0",
-                                note=f"Paper skipped: {str(exc)[:100]}",
+                                note=f"Paper skipped: {str(exc)[:90]}",
                             )
                             break
-                        else:
-                            log.exception("[%s] LIVE buy error for %s", bot_id, grid_id)
-                            self.store.set_bot_error(bot_id, str(exc)[:200])
-                            break
+                        log.exception("[%s] LIVE buy error for %s", bot_id, grid_id)
+                        self.store.set_bot_error(bot_id, str(exc)[:200])
+                        break
 
-        # 6. Snapshot & wallet telemetry
+        # Snapshot telemetry
         active_buys, locked_sells, err_cnt = self.store.counts_for_bot(bot_id)
         n_sells, total_pnl = self.store.realized_pnl_summary(bot_id)
-        if mode == "PAPER":
+        if paper:
             w = paper.wallet()
-            q_free = w[bot["quote_asset"]]["free"]
-            q_locked = w[bot["quote_asset"]]["locked"]
-            b_free = w[bot["base_asset"]]["free"]
-            b_locked = w[bot["base_asset"]]["locked"]
+            q_free, q_locked = w[bot["quote_asset"]]["free"], w[bot["quote_asset"]]["locked"]
+            b_free, b_locked = w[bot["base_asset"]]["free"], w[bot["base_asset"]]["locked"]
         else:
-            # Isolated per-bot live accounting
             budget = D(bot["max_bot_budget"]) if bot.get("max_bot_budget") else self.store.get_live_free(bot["quote_asset"])
             committed = self.store.total_committed_for_bot(bot_id)
             q_locked = committed
@@ -1562,10 +1749,10 @@ class MultiGridEngine:
     def once(self):
         self._sync_markets_and_fees(force=False)
         self._sync_live_balances(force=False)
+        self._poll_telegram_commands()
         self._process_commands()
 
-        bots = self.store.all_bots()
-        for bot in bots:
+        for bot in self.store.all_bots():
             if bot["status"] == "STOPPED":
                 continue
             try:
@@ -1588,17 +1775,16 @@ class MultiGridEngine:
                 except Exception:
                     log.exception("Engine cycle #%s error", cycle)
                 if max_cycles > 0 and cycle >= max_cycles:
-                    log.info("Reached max_cycles=%s; exiting cleanly.", max_cycles)
                     break
                 time.sleep(POLL_SECONDS)
         except KeyboardInterrupt:
-            log.info("Engine interrupted; shutting down.")
+            log.info("Engine interrupted.")
         finally:
             lock.release()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Wallex Multi-Grid Bot Engine v5")
-    parser.add_argument("--cycles", type=int, default=0, help="Run N cycles then exit (0=forever)")
+    parser = argparse.ArgumentParser(description="Wallex Multi-Grid Bot Engine v6")
+    parser.add_argument("--cycles", type=int, default=0)
     args = parser.parse_args()
     MultiGridEngine().run(max_cycles=args.cycles)
